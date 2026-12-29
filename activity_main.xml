@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="#F8FAFC">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="6dp"
+        android:background="#1E1B4B">
+
+        <Button
+            android:id="@+id/btnToggleWake"
+            android:layout_width="0dp"
+            android:layout_weight="1"
+            android:layout_height="38dp"
+            android:text="🎙 Fon tinglash: O'chiq"
+            android:textSize="12sp"
+            android:textAllCaps="false"
+            android:backgroundTint="#4F46E5"
+            android:textColor="#FFFFFF" />
+
+        <Space android:layout_width="6dp" android:layout_height="1dp" />
+
+        <Button
+            android:id="@+id/btnAdminSettings"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:text="🔑 Sozlamalar"
+            android:textSize="12sp"
+            android:textAllCaps="false"
+            android:backgroundTint="#312E81"
+            android:textColor="#FFFFFF" />
+    </LinearLayout>
+
+    <WebView
+        android:id="@+id/webView"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1" />
+</LinearLayout>
