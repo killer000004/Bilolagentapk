@@ -77,12 +77,17 @@ object InstantCommands {
         return Result(false)
     }
 
-    private fun setTorch(context: Context, enabled: Boolean): Boolean = try {
-        val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val camId = cm.cameraIdList.firstOrNull {
-            cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-        } ?: return false
-        cm.setTorchMode(camId, enabled)
-        true
-    } catch (_: Exception) { false }
+        private fun setTorch(context: Context, enabled: Boolean): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val camId = cm.cameraIdList.firstOrNull {
+                cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return false
+            cm.setTorchMode(camId, enabled)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
 }
+
