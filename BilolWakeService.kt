@@ -46,8 +46,8 @@ class BilolWakeService : Service() {
 
     private var isDestroyedFlag = false
     private var isBusySpeaking = false
+    private var isListening = false
     private var awaitCommandUntilMs = 0L
-    private var errorStreak = 0
     private var useDefaultLang = false
 
     private val http = OkHttpClient.Builder()
@@ -70,7 +70,7 @@ class BilolWakeService : Service() {
             startForeground(NOTIF_ID, notif)
         }
 
-        mainHandler.postDelayed({ startListeningCycle() }, 400)
+        mainHandler.postDelayed({ startListeningCycle() }, 600)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -90,7 +90,8 @@ class BilolWakeService : Service() {
         } catch (_: Exception) {}
     }
 
-    private fun recreateRecognizer() {
+    private fun destroyRecognizer() {
+        isListening = false
         try {
             speechRecognizer?.destroy()
         } catch (_: Exception) {}
@@ -98,7 +99,7 @@ class BilolWakeService : Service() {
     }
 
     private fun startListeningCycle() {
-        if (isDestroyedFlag || isBusySpeaking) return
+        if (isDestroyedFlag || isBusySpeaking || isListening) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             updateNotification("Google ovoz xizmati topilmadi!")
             return
@@ -111,14 +112,17 @@ class BilolWakeService : Service() {
             }
             val recIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (useDefaultLang) Locale.getDefault().toLanguageTag() else "uz-UZ")
+                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (useDefaultLang) "ru-RU" else "uz-UZ")
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             }
+            isListening = true
             speechRecognizer?.startListening(recIntent)
         } catch (e: Exception) {
-            updateNotification("Boshlash xatosi: ${e.message?.take(26)}")
-            recreateRecognizer()
+            isListening = false
+            updateNotification("Boshlash xatosi: ${e.message?.take(24)}")
+            destroyRecognizer()
             scheduleRestart(1500)
         }
     }
@@ -130,17 +134,13 @@ class BilolWakeService : Service() {
     }
 
     private val restartRunnable = Runnable {
-        try {
-            wakeLock?.let { if (!it.isHeld) it.acquire(60 * 60 * 1000L) }
-            speechRecognizer?.cancel()
-        } catch (_: Exception) {}
+        wakeLock?.let { if (!it.isHeld) it.acquire(60 * 60 * 1000L) }
         startListeningCycle()
     }
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
-            errorStreak = 0
-            val mode = if (useDefaultLang) "avto" else "uz"
+            val mode = if (useDefaultLang) "ru" else "uz"
             updateNotification("Tinglayapti ($mode)... 'Bilol' deng")
         }
         override fun onBeginningOfSpeech() {
@@ -148,7 +148,9 @@ class BilolWakeService : Service() {
         }
         override fun onRmsChanged(rmsdB: Float) {}
         override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {}
+        override fun onEndOfSpeech() {
+            isListening = false
+        }
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onPartialResults(partialResults: Bundle?) {
@@ -159,38 +161,39 @@ class BilolWakeService : Service() {
         }
 
         override fun onError(error: Int) {
-            errorStreak++
+            isListening = false
             if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                 updateNotification("Mikrofon ruxsati yo'q!")
                 return
             }
             if (error == 12 || error == 13) {
                 useDefaultLang = true
-                updateNotification("uz-UZ yo'q → avto tilga o'tdi")
-                recreateRecognizer()
-                scheduleRestart(800)
+                updateNotification("uz-UZ yo'q → ru rejimi")
+                destroyRecognizer()
+                scheduleRestart(900)
                 return
             }
-            if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_CLIENT || errorStreak >= 4) {
+            if (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
                 updateNotification("Qayta ulanmoqda (kod $error)")
-                recreateRecognizer()
-                scheduleRestart(1200)
+                destroyRecognizer()
+                scheduleRestart(1500)
                 return
             }
             if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                 updateNotification("Xato kodi: $error")
             }
-            scheduleRestart(550)
+            scheduleRestart(700)
         }
 
         override fun onResults(results: Bundle?) {
+            isListening = false
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
             val heard = matches.firstOrNull()?.trim().orEmpty()
             if (heard.isNotEmpty()) {
                 updateNotification("Eshitildi: ${heard.take(34)}")
                 handleHeardText(heard, matches.joinToString(" ").lowercase(Locale.getDefault()))
             } else {
-                scheduleRestart(350)
+                scheduleRestart(500)
             }
         }
     }
@@ -205,7 +208,7 @@ class BilolWakeService : Service() {
         val waitingCommand = System.currentTimeMillis() < awaitCommandUntilMs
 
         if (!hasWake && !waitingCommand) {
-            scheduleRestart(350)
+            scheduleRestart(500)
             return
         }
 
@@ -220,7 +223,7 @@ class BilolWakeService : Service() {
                 awaitCommandUntilMs = System.currentTimeMillis() + 10000L
                 isBusySpeaking = false
                 updateNotification("Savolingizni ayting...")
-                scheduleRestart(250)
+                scheduleRestart(400)
             }
             return
         }
@@ -339,7 +342,7 @@ class BilolWakeService : Service() {
     private fun resumeListening() {
         isBusySpeaking = false
         updateNotification("Tinglayapti... 'Bilol' deng")
-        scheduleRestart(350)
+        scheduleRestart(500)
     }
 
     private fun createChannel() {
@@ -373,7 +376,7 @@ class BilolWakeService : Service() {
     override fun onDestroy() {
         isDestroyedFlag = true
         mainHandler.removeCallbacksAndMessages(null)
-        recreateRecognizer()
+        destroyRecognizer()
         try { mediaPlayer?.release() } catch (_: Exception) {}
         try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
         super.onDestroy()
