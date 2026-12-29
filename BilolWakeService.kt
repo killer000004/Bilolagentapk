@@ -87,7 +87,7 @@ class BilolWakeService : Service() {
     private fun beep() {
         try {
             val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 85)
-            tg.startTone(ToneGenerator.TONE_PROP_ACK, 160)
+            tg.startTone(ToneGenerator.TONE_PROP_ACK, 150)
             mainHandler.postDelayed({ tg.release() }, 220)
         } catch (_: Exception) {}
     }
@@ -95,18 +95,13 @@ class BilolWakeService : Service() {
     @SuppressLint("MissingPermission")
     private fun recordLoop() {
         val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(SAMPLE_RATE / 2)
 
         val audioRecord = try {
             AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
+                MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 2
             )
         } catch (e: Exception) {
             updateNotification("Mikrofon ochilmadi: ${e.message?.take(22)}")
@@ -120,63 +115,55 @@ class BilolWakeService : Service() {
         }
 
         audioRecord.startRecording()
-        updateNotification("Tinglayapti (jonli)... 'Bilol' deng")
-
-        val frameSize = 1600 // 100 ms @ 16 kHz
+        val frameSize = 1600
         val buf = ShortArray(frameSize)
         val pcmOut = ByteArrayOutputStream()
-        var inSpeech = false
-        var silenceMs = 0L
-        var speechMs = 0L
-        var threshold = 1100.0
 
+        var noiseSum = 0.0; var calCount = 0
+        while (running && calCount < 8) {
+            val r = audioRecord.read(buf, 0, frameSize)
+            if (r > 0) {
+                var s = 0.0
+                for (i in 0 until r) s += buf[i].toDouble() * buf[i].toDouble()
+                noiseSum += sqrt(s / r); calCount++
+            }
+        }
+        val noiseFloor = if (calCount > 0) noiseSum / calCount else 400.0
+        val threshold = (noiseFloor * 2.4).coerceIn(750.0, 2600.0)
+        updateNotification("Tinglayapti (jonli)... 'Bilol' deng")
+
+        var inSpeech = false; var silenceMs = 0L; var speechMs = 0L
         try {
             while (running) {
                 val read = audioRecord.read(buf, 0, frameSize)
-                if (read <= 0) {
-                    Thread.sleep(50)
-                    continue
-                }
+                if (read <= 0) { Thread.sleep(50); continue }
                 if (busySpeaking) {
-                    inSpeech = false
-                    pcmOut.reset()
-                    silenceMs = 0L
-                    speechMs = 0L
-                    continue
+                    inSpeech = false; pcmOut.reset(); silenceMs = 0L; speechMs = 0L; continue
                 }
-
-                // Ovoz balandligini (RMS) hisoblash
                 var sum = 0.0
-                for (i in 0 until read) {
-                    val v = buf[i].toDouble()
-                    sum += v * v
-                }
+                for (i in 0 until read) { val v = buf[i].toDouble(); sum += v * v }
                 val rms = sqrt(sum / read)
 
                 if (rms > threshold) {
                     if (!inSpeech) {
-                        inSpeech = true
-                        pcmOut.reset()
-                        speechMs = 0L
+                        inSpeech = true; pcmOut.reset(); speechMs = 0L
                         updateNotification("Ovoz sezildi...")
                     }
-                    silenceMs = 0L
-                    speechMs += 100L
+                    silenceMs = 0L; speechMs += 100L
                     writeShortsToStream(buf, read, pcmOut)
                 } else if (inSpeech) {
                     silenceMs += 100L
                     writeShortsToStream(buf, read, pcmOut)
-                    // 750 ms jimlik yoki maksimal 6 soniya -> serverga yuborish
-                    if (silenceMs >= 750L || speechMs >= 6000L) {
+                    if (silenceMs >= 700L || speechMs >= 6000L) {
                         val pcmBytes = pcmOut.toByteArray()
-                        pcmOut.reset()
-                        inSpeech = false
-                        silenceMs = 0L
-                        val durMs = speechMs
-                        speechMs = 0L
+                        pcmOut.reset(); inSpeech = false; silenceMs = 0L
+                        val durMs = speechMs; speechMs = 0L
                         if (durMs >= 400L && pcmBytes.size > 8000) {
-                            val wav = wrapPcmInWav(pcmBytes, SAMPLE_RATE)
-                            sendWavToServer(wav)
+                            if (VoiceId.isEnrolled(this) && !VoiceId.matchesOwner(this, pcmBytes)) {
+                                updateNotification("Begona ovoz e'tiborga olinmadi")
+                                continue
+                            }
+                            sendWavToServer(wrapPcmInWav(pcmBytes, SAMPLE_RATE))
                         } else {
                             updateNotification("Tinglayapti (jonli)... 'Bilol' deng")
                         }
@@ -198,22 +185,13 @@ class BilolWakeService : Service() {
     }
 
     private fun wrapPcmInWav(pcm: ByteArray, sampleRate: Int): ByteArray {
-        val totalDataLen = pcm.size + 36
-        val byteRate = sampleRate * 2
         val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put("RIFF".toByteArray())
-            putInt(totalDataLen)
-            put("WAVE".toByteArray())
-            put("fmt ".toByteArray())
-            putInt(16)
-            putShort(1.toShort())
-            putShort(1.toShort())
-            putInt(sampleRate)
-            putInt(byteRate)
-            putShort(2.toShort())
-            putShort(16.toShort())
-            put("data".toByteArray())
-            putInt(pcm.size)
+            put("RIFF".toByteArray()); putInt(pcm.size + 36)
+            put("WAVE".toByteArray()); put("fmt ".toByteArray())
+            putInt(16); putShort(1.toShort()); putShort(1.toShort())
+            putInt(sampleRate); putInt(sampleRate * 2)
+            putShort(2.toShort()); putShort(16.toShort())
+            put("data".toByteArray()); putInt(pcm.size)
         }.array()
         return header + pcm
     }
@@ -251,13 +229,23 @@ class BilolWakeService : Service() {
                 val awaitingNext = obj.optBoolean("awaiting_next", false)
 
                 if (!triggered) {
-                    updateNotification(if (heard.isNotEmpty()) "Tinglayapti... (oxirgi: ${heard.take(18)})" else "Tinglayapti (jonli)... 'Bilol' deng")
+                    updateNotification(if (heard.isNotEmpty()) "Tinglayapti... (${heard.take(18)})" else "Tinglayapti (jonli)... 'Bilol' deng")
                     return@use
                 }
 
+                val instant = InstantCommands.tryExecute(this, heard)
                 awaitingCommandUntilMs = 0L
                 busySpeaking = true
                 beep()
+                if (instant.handled) {
+                    updateNotification("Bajarildi: ${instant.reply}")
+                    playServerTtsAsync(instant.reply) {
+                        busySpeaking = false
+                        updateNotification("Tinglayapti (jonli)... 'Bilol' deng")
+                    }
+                    return@use
+                }
+
                 updateNotification("Javob bermoqda...")
                 mainHandler.post {
                     if (audioB64.isNotEmpty()) {
@@ -281,11 +269,28 @@ class BilolWakeService : Service() {
         }
     }
 
+    private fun playServerTtsAsync(text: String, onDone: () -> Unit) {
+        Thread {
+            try {
+                val baseUrl = SecurePrefs.getServerUrl(this)
+                val secret = SecurePrefs.getVoiceSecret(this)
+                val bodyJson = JSONObject().put("text", text).toString()
+                val reqBuilder = Request.Builder()
+                    .url("$baseUrl/tts")
+                    .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                if (secret.isNotEmpty()) reqBuilder.addHeader("Authorization", "Bearer $secret")
+                http.newCall(reqBuilder.build()).execute().use { resp ->
+                    val b64 = if (resp.isSuccessful) JSONObject(resp.body?.string().orEmpty()).optString("audio_b64", "") else ""
+                    mainHandler.post { if (b64.isNotEmpty()) playMp3Base64(b64, onDone) else onDone() }
+                }
+            } catch (_: Exception) { mainHandler.post(onDone) }
+        }.start()
+    }
+
     private fun playMp3Base64(b64: String, onDone: () -> Unit) {
         try {
-            val bytes = Base64.decode(b64, Base64.DEFAULT)
             val tmp = File(cacheDir, "bilol_reply.mp3")
-            tmp.writeBytes(bytes)
+            tmp.writeBytes(Base64.decode(b64, Base64.DEFAULT))
             mediaPlayer?.release()
             mediaPlayer = MediaPlayer().apply {
                 setAudioAttributes(
@@ -295,23 +300,11 @@ class BilolWakeService : Service() {
                         .build()
                 )
                 setDataSource(tmp.absolutePath)
-                setOnCompletionListener {
-                    it.release()
-                    mediaPlayer = null
-                    onDone()
-                }
-                setOnErrorListener { mp, _, _ ->
-                    mp.release()
-                    mediaPlayer = null
-                    onDone()
-                    true
-                }
-                prepare()
-                start()
+                setOnCompletionListener { it.release(); mediaPlayer = null; onDone() }
+                setOnErrorListener { mp, _, _ -> mp.release(); mediaPlayer = null; onDone(); true }
+                prepare(); start()
             }
-        } catch (_: Exception) {
-            onDone()
-        }
+        } catch (_: Exception) { onDone() }
     }
 
     private fun createChannel() {
@@ -324,8 +317,7 @@ class BilolWakeService : Service() {
     private fun buildNotification(text: String): Notification {
         val openIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val stopIntent = PendingIntent.getService(
-            this, 1,
-            Intent(this, BilolWakeService::class.java).apply { action = ACTION_STOP },
+            this, 1, Intent(this, BilolWakeService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
