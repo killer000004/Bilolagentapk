@@ -8,7 +8,9 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -18,7 +20,6 @@ import android.os.PowerManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
 import android.util.Base64
 import androidx.core.app.NotificationCompat
 import okhttp3.MediaType.Companion.toMediaType
@@ -30,7 +31,7 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
-class BilolWakeService : Service(), TextToSpeech.OnInitListener {
+class BilolWakeService : Service() {
 
     companion object {
         const val CHANNEL_ID = "bilol_wake_channel"
@@ -42,8 +43,6 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
     private var speechRecognizer: SpeechRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var mediaPlayer: MediaPlayer? = null
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
 
     private var isDestroyedFlag = false
     private var isBusySpeaking = false
@@ -57,11 +56,10 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        tts = TextToSpeech(this, this)
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BilolAI::WakeListenLock")
         wakeLock?.setReferenceCounted(false)
-        wakeLock?.acquire(60 * 60 * 1000L) // 1 soatlik blok himoyasi (qayta yangilanadi)
+        wakeLock?.acquire(60 * 60 * 1000L)
 
         val notif = buildNotification("Bilol eshitmoqda... ('Bilol' deb chaqiring)")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -82,17 +80,18 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
         return START_STICKY
     }
 
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            tts?.language = Locale("uz", "UZ")
-            ttsReady = true
-        }
+    private fun beep() {
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 80)
+            tg.startTone(ToneGenerator.TONE_PROP_ACK, 180)
+            mainHandler.postDelayed({ tg.release() }, 250)
+        } catch (_: Exception) {}
     }
 
     private fun startListeningCycle() {
         if (isDestroyedFlag || isBusySpeaking) return
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            updateNotification("SpeechRecognizer mavjud emas")
+            updateNotification("Google ovoz xizmati topilmadi")
             return
         }
         try {
@@ -104,14 +103,14 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
             val recIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "uz-UZ")
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1500L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1200L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1100L)
             }
             speechRecognizer?.startListening(recIntent)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            updateNotification("Qayta urinilmoqda: ${e.message?.take(25)}")
             scheduleRestart(1200)
         }
     }
@@ -126,8 +125,7 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
         try {
             wakeLock?.let { if (!it.isHeld) it.acquire(60 * 60 * 1000L) }
             speechRecognizer?.cancel()
-        } catch (_: Exception) {
-        }
+        } catch (_: Exception) {}
         startListeningCycle()
     }
 
@@ -141,26 +139,36 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onError(error: Int) {
+            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                updateNotification("Mikrofon ruxsati berilmagan!")
+                return
+            }
+            if (error == SpeechRecognizer.ERROR_AUDIO || error == SpeechRecognizer.ERROR_SERVER) {
+                updateNotification("Ovoz xatosi ($error) — qayta ulanmoqda")
+            }
             val delay = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1200L else 550L
             scheduleRestart(delay)
         }
 
         override fun onResults(results: Bundle?) {
-            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            val heard = matches?.firstOrNull()?.trim().orEmpty()
+            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+            val heard = matches.firstOrNull()?.trim().orEmpty()
             if (heard.isNotEmpty()) {
-                handleHeardText(heard)
+                updateNotification("Eshitildi: ${heard.take(36)}")
+                handleHeardText(heard, matches.joinToString(" ").lowercase(Locale.getDefault()))
             } else {
                 scheduleRestart(350)
             }
         }
     }
 
-    private fun handleHeardText(raw: String) {
-        val low = raw.lowercase(Locale.getDefault())
-        val wakeWords = listOf("bilol", "bilo", "bilol aka", "biloljon", "bilo aka")
-        val hasWake = wakeWords.any { low.contains(it) }
-        val isCheck = low.contains("eshityapsan") || low.contains("eshityapsiz")
+    private fun handleHeardText(raw: String, allVariantsLow: String) {
+        val wakeWords = listOf(
+            "bilol", "bilo", "bilal", "belol", "pilol", "bill", "bila",
+            "билол", "било", "билал", "белол", "білол"
+        )
+        val hasWake = wakeWords.any { allVariantsLow.contains(it) }
+        val isCheck = allVariantsLow.contains("eshityapsan") || allVariantsLow.contains("eshityapsiz") || allVariantsLow.contains("слышишь")
         val waitingCommand = System.currentTimeMillis() < awaitCommandUntilMs
 
         if (!hasWake && !waitingCommand) {
@@ -169,14 +177,14 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
         }
 
         awaitCommandUntilMs = 0L
+        beep()
 
-        // Faqat "Bilol" yoki "Bilol, meni eshityapsanmi?" deyilganda tezkor javob
-        val cleaned = raw.replace(Regex("(?i)\b(biloljon|bilol|bilo)\b"), "").trim(' ', ',', '.', '!')
+        val cleaned = raw.replace(Regex("(?i)\\b(biloljon|bilol|bilal|bilo|belol|билол|било)\\b"), "").trim(' ', ',', '.', '!')
         if (cleaned.isEmpty() || isCheck) {
             isBusySpeaking = true
             updateNotification("Javob bermoqda...")
-            speakTextAndThen("Eshityapman, aka! Nima xizmat?") {
-                awaitCommandUntilMs = System.currentTimeMillis() + 9000L
+            playServerTtsAsync("Eshityapman, aka! Nima xizmat?") {
+                awaitCommandUntilMs = System.currentTimeMillis() + 10000L
                 isBusySpeaking = false
                 updateNotification("Savolingizni ayting...")
                 scheduleRestart(250)
@@ -184,10 +192,39 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
             return
         }
 
-        // To'liq savolni Bilol serveriga yuborish
         isBusySpeaking = true
-        updateNotification("Javob olinmoqda: ${cleaned.take(36)}")
+        updateNotification("Javob olinmoqda: ${cleaned.take(32)}")
         askServerAsync(cleaned)
+    }
+
+    private fun playServerTtsAsync(text: String, onDone: () -> Unit) {
+        Thread {
+            try {
+                val baseUrl = SecurePrefs.getServerUrl(this)
+                val secret = SecurePrefs.getVoiceSecret(this)
+                val bodyJson = JSONObject().put("text", text).toString()
+                val reqBuilder = Request.Builder()
+                    .url("$baseUrl/tts")
+                    .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                if (secret.isNotEmpty()) reqBuilder.addHeader("Authorization", "Bearer $secret")
+
+                http.newCall(reqBuilder.build()).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    val b64 = if (resp.isSuccessful) JSONObject(raw).optString("audio_b64", "") else ""
+                    mainHandler.post {
+                        if (b64.isNotEmpty()) playMp3Base64(b64, onDone) else {
+                            updateNotification("TTS javob kelmadi (${resp.code})")
+                            onDone()
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                mainHandler.post {
+                    updateNotification("Serverga ulanib bo'lmadi")
+                    onDone()
+                }
+            }
+        }.start()
     }
 
     private fun askServerAsync(question: String) {
@@ -201,32 +238,33 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
                 val reqBuilder = Request.Builder()
                     .url("$baseUrl/ask")
                     .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                if (voiceSecret.isNotEmpty()) {
-                    reqBuilder.addHeader("Authorization", "Bearer $voiceSecret")
-                }
-                if (ownerPin.isNotEmpty()) {
-                    reqBuilder.addHeader("X-Owner-Pin", ownerPin)
-                }
+                if (voiceSecret.isNotEmpty()) reqBuilder.addHeader("Authorization", "Bearer $voiceSecret")
+                if (ownerPin.isNotEmpty()) reqBuilder.addHeader("X-Owner-Pin", ownerPin)
 
                 http.newCall(reqBuilder.build()).execute().use { resp ->
                     val rawResp = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        throw Exception("HTTP ${resp.code}")
+                        mainHandler.post {
+                            updateNotification("Server xato: HTTP ${resp.code}")
+                            resumeListening()
+                        }
+                        return@use
                     }
                     val obj = JSONObject(rawResp)
                     val audioB64 = obj.optString("audio_b64", "")
-                    val reply = obj.optString("reply", "Javob olindi.")
                     mainHandler.post {
                         if (audioB64.isNotEmpty()) {
                             playMp3Base64(audioB64) { resumeListening() }
                         } else {
-                            speakTextAndThen(reply.take(280)) { resumeListening() }
+                            updateNotification("Javob ovozi bo'sh")
+                            resumeListening()
                         }
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 mainHandler.post {
-                    speakTextAndThen("Serverga ulanib bo'lmadi, aka.") { resumeListening() }
+                    updateNotification("Ulanish xatosi: ${e.message?.take(22)}")
+                    resumeListening()
                 }
             }
         }.start()
@@ -265,21 +303,6 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun speakTextAndThen(text: String, onDone: () -> Unit) {
-        if (!ttsReady) {
-            mainHandler.postDelayed(onDone, 900)
-            return
-        }
-        val id = "bilol_${System.currentTimeMillis()}"
-        tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) {}
-            override fun onDone(utteranceId: String?) { mainHandler.post(onDone) }
-            @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) { mainHandler.post(onDone) }
-        })
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
-    }
-
     private fun resumeListening() {
         isBusySpeaking = false
         updateNotification("Bilol eshitmoqda... ('Bilol' deb chaqiring)")
@@ -289,16 +312,12 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(CHANNEL_ID, "Bilol ovozli yordamchi", NotificationManager.IMPORTANCE_LOW)
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(ch)
+            getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
         }
     }
 
     private fun buildNotification(text: String): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE
-        )
+        val openIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val stopIntent = PendingIntent.getService(
             this, 1,
             Intent(this, BilolWakeService::class.java).apply { action = ACTION_STOP },
@@ -315,8 +334,7 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun updateNotification(text: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, buildNotification(text))
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
     }
 
     override fun onDestroy() {
@@ -324,7 +342,6 @@ class BilolWakeService : Service(), TextToSpeech.OnInitListener {
         mainHandler.removeCallbacksAndMessages(null)
         try { speechRecognizer?.destroy() } catch (_: Exception) {}
         try { mediaPlayer?.release() } catch (_: Exception) {}
-        try { tts?.shutdown() } catch (_: Exception) {}
         try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
         super.onDestroy()
     }
