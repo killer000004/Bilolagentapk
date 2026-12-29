@@ -1,5 +1,6 @@
 package uz.bilol.assistant
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,18 +9,17 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
 import android.media.MediaPlayer
+import android.media.MediaRecorder
 import android.media.ToneGenerator
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.util.Base64
 import androidx.core.app.NotificationCompat
 import okhttp3.MediaType.Companion.toMediaType
@@ -27,9 +27,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.util.Locale
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
+import kotlin.math.sqrt
 
 class BilolWakeService : Service() {
 
@@ -37,18 +40,16 @@ class BilolWakeService : Service() {
         const val CHANNEL_ID = "bilol_wake_channel"
         const val NOTIF_ID = 1001
         const val ACTION_STOP = "uz.bilol.assistant.STOP_WAKE"
+        private const val SAMPLE_RATE = 16000
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var speechRecognizer: SpeechRecognizer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var mediaPlayer: MediaPlayer? = null
-
-    private var isDestroyedFlag = false
-    private var isBusySpeaking = false
-    private var isListening = false
-    private var awaitCommandUntilMs = 0L
-    private var useDefaultLang = false
+    @Volatile private var running = false
+    @Volatile private var busySpeaking = false
+    @Volatile private var awaitingCommandUntilMs = 0L
+    private var recThread: Thread? = null
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -59,18 +60,19 @@ class BilolWakeService : Service() {
         super.onCreate()
         createChannel()
         val pm = getSystemService(POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BilolAI::WakeListenLock")
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BilolAI::AudioRecordLock")
         wakeLock?.setReferenceCounted(false)
         wakeLock?.acquire(60 * 60 * 1000L)
 
-        val notif = buildNotification("Tayyorlanmoqda...")
+        val notif = buildNotification("Mikrofon ishga tushmoqda...")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         } else {
             startForeground(NOTIF_ID, notif)
         }
 
-        mainHandler.postDelayed({ startListeningCycle() }, 600)
+        running = true
+        recThread = Thread { recordLoop() }.also { it.start() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -85,225 +87,198 @@ class BilolWakeService : Service() {
     private fun beep() {
         try {
             val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 85)
-            tg.startTone(ToneGenerator.TONE_PROP_ACK, 180)
-            mainHandler.postDelayed({ tg.release() }, 250)
+            tg.startTone(ToneGenerator.TONE_PROP_ACK, 160)
+            mainHandler.postDelayed({ tg.release() }, 220)
         } catch (_: Exception) {}
     }
 
-    private fun destroyRecognizer() {
-        isListening = false
-        try {
-            speechRecognizer?.destroy()
-        } catch (_: Exception) {}
-        speechRecognizer = null
-    }
+    @SuppressLint("MissingPermission")
+    private fun recordLoop() {
+        val minBuf = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(SAMPLE_RATE / 2)
 
-    private fun startListeningCycle() {
-        if (isDestroyedFlag || isBusySpeaking || isListening) return
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            updateNotification("Google ovoz xizmati topilmadi!")
-            return
-        }
-        try {
-            if (speechRecognizer == null) {
-                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                    setRecognitionListener(listener)
-                }
-            }
-            val recIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (useDefaultLang) "ru-RU" else "uz-UZ")
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-            }
-            isListening = true
-            speechRecognizer?.startListening(recIntent)
+        val audioRecord = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
         } catch (e: Exception) {
-            isListening = false
-            updateNotification("Boshlash xatosi: ${e.message?.take(24)}")
-            destroyRecognizer()
-            scheduleRestart(1500)
-        }
-    }
-
-    private fun scheduleRestart(delayMs: Long) {
-        if (isDestroyedFlag || isBusySpeaking) return
-        mainHandler.removeCallbacks(restartRunnable)
-        mainHandler.postDelayed(restartRunnable, delayMs)
-    }
-
-    private val restartRunnable = Runnable {
-        wakeLock?.let { if (!it.isHeld) it.acquire(60 * 60 * 1000L) }
-        startListeningCycle()
-    }
-
-    private val listener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {
-            val mode = if (useDefaultLang) "ru" else "uz"
-            updateNotification("Tinglayapti ($mode)... 'Bilol' deng")
-        }
-        override fun onBeginningOfSpeech() {
-            updateNotification("Ovoz sezildi...")
-        }
-        override fun onRmsChanged(rmsdB: Float) {}
-        override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {
-            isListening = false
-        }
-        override fun onEvent(eventType: Int, params: Bundle?) {}
-
-        override fun onPartialResults(partialResults: Bundle?) {
-            val part = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-            if (part.isNotEmpty()) {
-                updateNotification("Eshitilmoqda: ${part.take(30)}")
-            }
-        }
-
-        override fun onError(error: Int) {
-            isListening = false
-            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                updateNotification("Mikrofon ruxsati yo'q!")
-                return
-            }
-            if (error == 12 || error == 13) {
-                useDefaultLang = true
-                updateNotification("uz-UZ yo'q → ru rejimi")
-                destroyRecognizer()
-                scheduleRestart(900)
-                return
-            }
-            if (error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
-                updateNotification("Qayta ulanmoqda (kod $error)")
-                destroyRecognizer()
-                scheduleRestart(1500)
-                return
-            }
-            if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                updateNotification("Xato kodi: $error")
-            }
-            scheduleRestart(700)
-        }
-
-        override fun onResults(results: Bundle?) {
-            isListening = false
-            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-            val heard = matches.firstOrNull()?.trim().orEmpty()
-            if (heard.isNotEmpty()) {
-                updateNotification("Eshitildi: ${heard.take(34)}")
-                handleHeardText(heard, matches.joinToString(" ").lowercase(Locale.getDefault()))
-            } else {
-                scheduleRestart(500)
-            }
-        }
-    }
-
-    private fun handleHeardText(raw: String, allVariantsLow: String) {
-        val wakeWords = listOf(
-            "bilol", "bilo", "bilal", "belol", "pilol", "bill", "bila", "balol",
-            "билол", "било", "билал", "белол", "білол", "пилол", "бил", "биол"
-        )
-        val hasWake = wakeWords.any { allVariantsLow.contains(it) }
-        val isCheck = allVariantsLow.contains("eshityapsan") || allVariantsLow.contains("eshityapsiz") || allVariantsLow.contains("слышишь")
-        val waitingCommand = System.currentTimeMillis() < awaitCommandUntilMs
-
-        if (!hasWake && !waitingCommand) {
-            scheduleRestart(500)
+            updateNotification("Mikrofon ochilmadi: ${e.message?.take(22)}")
             return
         }
 
-        awaitCommandUntilMs = 0L
-        beep()
-
-        val cleaned = raw.replace(Regex("(?i)\\b(biloljon|bilol|bilal|bilo|belol|билол|било|билал)\\b"), "").trim(' ', ',', '.', '!')
-        if (cleaned.isEmpty() || isCheck) {
-            isBusySpeaking = true
-            updateNotification("Javob bermoqda...")
-            playServerTtsAsync("Eshityapman, aka! Nima xizmat?") {
-                awaitCommandUntilMs = System.currentTimeMillis() + 10000L
-                isBusySpeaking = false
-                updateNotification("Savolingizni ayting...")
-                scheduleRestart(400)
-            }
+        if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+            updateNotification("Mikrofon ruxsatini tekshiring!")
+            audioRecord.release()
             return
         }
 
-        isBusySpeaking = true
-        updateNotification("Javob olinmoqda: ${cleaned.take(30)}")
-        askServerAsync(cleaned)
-    }
+        audioRecord.startRecording()
+        updateNotification("Tinglayapti (jonli)... 'Bilol' deng")
 
-    private fun playServerTtsAsync(text: String, onDone: () -> Unit) {
-        Thread {
-            try {
-                val baseUrl = SecurePrefs.getServerUrl(this)
-                val secret = SecurePrefs.getVoiceSecret(this)
-                val bodyJson = JSONObject().put("text", text).toString()
-                val reqBuilder = Request.Builder()
-                    .url("$baseUrl/tts")
-                    .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                if (secret.isNotEmpty()) reqBuilder.addHeader("Authorization", "Bearer $secret")
+        val frameSize = 1600 // 100 ms @ 16 kHz
+        val buf = ShortArray(frameSize)
+        val pcmOut = ByteArrayOutputStream()
+        var inSpeech = false
+        var silenceMs = 0L
+        var speechMs = 0L
+        var threshold = 1100.0
 
-                http.newCall(reqBuilder.build()).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    val b64 = if (resp.isSuccessful) JSONObject(raw).optString("audio_b64", "") else ""
-                    mainHandler.post {
-                        if (b64.isNotEmpty()) playMp3Base64(b64, onDone) else {
-                            updateNotification("TTS xato: HTTP ${resp.code}")
-                            onDone()
-                        }
-                    }
+        try {
+            while (running) {
+                val read = audioRecord.read(buf, 0, frameSize)
+                if (read <= 0) {
+                    Thread.sleep(50)
+                    continue
                 }
-            } catch (_: Exception) {
-                mainHandler.post {
-                    updateNotification("Serverga ulanib bo'lmadi")
-                    onDone()
+                if (busySpeaking) {
+                    inSpeech = false
+                    pcmOut.reset()
+                    silenceMs = 0L
+                    speechMs = 0L
+                    continue
                 }
-            }
-        }.start()
-    }
 
-    private fun askServerAsync(question: String) {
-        Thread {
-            try {
-                val baseUrl = SecurePrefs.getServerUrl(this)
-                val ownerPin = SecurePrefs.getOwnerPin(this)
-                val voiceSecret = SecurePrefs.getVoiceSecret(this)
+                // Ovoz balandligini (RMS) hisoblash
+                var sum = 0.0
+                for (i in 0 until read) {
+                    val v = buf[i].toDouble()
+                    sum += v * v
+                }
+                val rms = sqrt(sum / read)
 
-                val bodyJson = JSONObject().put("text", question).toString()
-                val reqBuilder = Request.Builder()
-                    .url("$baseUrl/ask")
-                    .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                if (voiceSecret.isNotEmpty()) reqBuilder.addHeader("Authorization", "Bearer $voiceSecret")
-                if (ownerPin.isNotEmpty()) reqBuilder.addHeader("X-Owner-Pin", ownerPin)
-
-                http.newCall(reqBuilder.build()).execute().use { resp ->
-                    val rawResp = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        mainHandler.post {
-                            updateNotification("Server xato: HTTP ${resp.code}")
-                            resumeListening()
-                        }
-                        return@use
+                if (rms > threshold) {
+                    if (!inSpeech) {
+                        inSpeech = true
+                        pcmOut.reset()
+                        speechMs = 0L
+                        updateNotification("Ovoz sezildi...")
                     }
-                    val obj = JSONObject(rawResp)
-                    val audioB64 = obj.optString("audio_b64", "")
-                    mainHandler.post {
-                        if (audioB64.isNotEmpty()) {
-                            playMp3Base64(audioB64) { resumeListening() }
+                    silenceMs = 0L
+                    speechMs += 100L
+                    writeShortsToStream(buf, read, pcmOut)
+                } else if (inSpeech) {
+                    silenceMs += 100L
+                    writeShortsToStream(buf, read, pcmOut)
+                    // 750 ms jimlik yoki maksimal 6 soniya -> serverga yuborish
+                    if (silenceMs >= 750L || speechMs >= 6000L) {
+                        val pcmBytes = pcmOut.toByteArray()
+                        pcmOut.reset()
+                        inSpeech = false
+                        silenceMs = 0L
+                        val durMs = speechMs
+                        speechMs = 0L
+                        if (durMs >= 400L && pcmBytes.size > 8000) {
+                            val wav = wrapPcmInWav(pcmBytes, SAMPLE_RATE)
+                            sendWavToServer(wav)
                         } else {
-                            updateNotification("Javob ovozi bo'sh")
-                            resumeListening()
+                            updateNotification("Tinglayapti (jonli)... 'Bilol' deng")
                         }
                     }
                 }
-            } catch (e: Exception) {
+            }
+        } catch (e: Exception) {
+            updateNotification("Mikrofon xatosi: ${e.message?.take(22)}")
+        } finally {
+            try { audioRecord.stop() } catch (_: Exception) {}
+            audioRecord.release()
+        }
+    }
+
+    private fun writeShortsToStream(buf: ShortArray, count: Int, out: ByteArrayOutputStream) {
+        val bb = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until count) bb.putShort(buf[i])
+        out.write(bb.array())
+    }
+
+    private fun wrapPcmInWav(pcm: ByteArray, sampleRate: Int): ByteArray {
+        val totalDataLen = pcm.size + 36
+        val byteRate = sampleRate * 2
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray())
+            putInt(totalDataLen)
+            put("WAVE".toByteArray())
+            put("fmt ".toByteArray())
+            putInt(16)
+            putShort(1.toShort())
+            putShort(1.toShort())
+            putInt(sampleRate)
+            putInt(byteRate)
+            putShort(2.toShort())
+            putShort(16.toShort())
+            put("data".toByteArray())
+            putInt(pcm.size)
+        }.array()
+        return header + pcm
+    }
+
+    private fun sendWavToServer(wavBytes: ByteArray) {
+        try {
+            wakeLock?.let { if (!it.isHeld) it.acquire(60 * 60 * 1000L) }
+            val baseUrl = SecurePrefs.getServerUrl(this)
+            val secret = SecurePrefs.getVoiceSecret(this)
+            val ownerPin = SecurePrefs.getOwnerPin(this)
+            val awaiting = System.currentTimeMillis() < awaitingCommandUntilMs
+
+            updateNotification("Tekshirilmoqda...")
+            val bodyJson = JSONObject()
+                .put("audio_b64", Base64.encodeToString(wavBytes, Base64.NO_WRAP))
+                .put("awaiting_command", awaiting)
+                .toString()
+
+            val reqBuilder = Request.Builder()
+                .url("$baseUrl/voice-wake")
+                .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            if (secret.isNotEmpty()) reqBuilder.addHeader("Authorization", "Bearer $secret")
+            if (ownerPin.isNotEmpty()) reqBuilder.addHeader("X-Owner-Pin", ownerPin)
+
+            http.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    updateNotification("Server xato: HTTP ${resp.code}")
+                    return@use
+                }
+                val obj = JSONObject(raw)
+                val heard = obj.optString("heard", "")
+                val triggered = obj.optBoolean("triggered", false)
+                val audioB64 = obj.optString("audio_b64", "")
+                val awaitingNext = obj.optBoolean("awaiting_next", false)
+
+                if (!triggered) {
+                    updateNotification(if (heard.isNotEmpty()) "Tinglayapti... (oxirgi: ${heard.take(18)})" else "Tinglayapti (jonli)... 'Bilol' deng")
+                    return@use
+                }
+
+                awaitingCommandUntilMs = 0L
+                busySpeaking = true
+                beep()
+                updateNotification("Javob bermoqda...")
                 mainHandler.post {
-                    updateNotification("Ulanish xatosi: ${e.message?.take(22)}")
-                    resumeListening()
+                    if (audioB64.isNotEmpty()) {
+                        playMp3Base64(audioB64) {
+                            if (awaitingNext) {
+                                awaitingCommandUntilMs = System.currentTimeMillis() + 12000L
+                                updateNotification("Savolingizni ayting...")
+                            } else {
+                                updateNotification("Tinglayapti (jonli)... 'Bilol' deng")
+                            }
+                            busySpeaking = false
+                        }
+                    } else {
+                        busySpeaking = false
+                        updateNotification("Javob ovozi bo'sh")
+                    }
                 }
             }
-        }.start()
+        } catch (e: Exception) {
+            updateNotification("Ulanish xatosi: ${e.message?.take(20)}")
+        }
     }
 
     private fun playMp3Base64(b64: String, onDone: () -> Unit) {
@@ -339,12 +314,6 @@ class BilolWakeService : Service() {
         }
     }
 
-    private fun resumeListening() {
-        isBusySpeaking = false
-        updateNotification("Tinglayapti... 'Bilol' deng")
-        scheduleRestart(500)
-    }
-
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val ch = NotificationChannel(CHANNEL_ID, "Bilol ovozli yordamchi", NotificationManager.IMPORTANCE_LOW)
@@ -374,9 +343,8 @@ class BilolWakeService : Service() {
     }
 
     override fun onDestroy() {
-        isDestroyedFlag = true
+        running = false
         mainHandler.removeCallbacksAndMessages(null)
-        destroyRecognizer()
         try { mediaPlayer?.release() } catch (_: Exception) {}
         try { wakeLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
         super.onDestroy()
