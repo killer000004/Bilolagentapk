@@ -50,6 +50,15 @@ object InstantCommands {
         if (low.contains("bugun qaysi") || low.contains("nechanchi sana") || low.contains("sana nima")) {
             return Result(true, "Bugun ${SimpleDateFormat("dd.MM.yyyy", Locale.getDefault()).format(Date())} sana, aka.")
         }
+                // 3) Soat / Sana
+        if (low.contains("soat nech") || low.contains("vaqt nech") || low.contains("сколько врем")) {
+            val t = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+            return Result(true, "Hozir soat $t, aka.")
+        }
+        if (low.contains("bugun qaysi") || low.contains("nechanchi sana") || low.contains("sana nima")) {
+            val d = SimpleDateFormat("dd.MM.yyyy", Locale.getDefault()).format(Date())
+            return Result(true, "Bugun $d sana, aka.")
+        }
         if (low.contains("zaryad") || low.contains("batarey") || low.contains("заряд")) {
             val pct = (context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
             return Result(true, "Telefon zaryadi $pct foiz, aka.")
