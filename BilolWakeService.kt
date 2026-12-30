@@ -31,6 +31,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.ArrayDeque
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
@@ -42,6 +43,7 @@ class BilolWakeService : Service() {
         const val NOTIF_ID = 1001
         const val ACTION_STOP = "uz.bilol.assistant.STOP_WAKE"
         private const val SAMPLE_RATE = 16000
+        private const val PRE_ROLL_FRAMES = 5 // 500 ms oldingi ovoz (utterance.ts uslubi)
         private const val ACK_TEXT = "Eshityapman, aka! Nima xizmat?"
         private const val ACK_FILE_NAME = "bilol_wake_ack.mp3"
     }
@@ -52,6 +54,8 @@ class BilolWakeService : Service() {
     @Volatile private var running = false
     @Volatile private var busySpeaking = false
     @Volatile private var awaitingCommandUntilMs = 0L
+    @Volatile private var lastSpokenText = ""
+    @Volatile private var lastSpokenAtMs = 0L
     private val uploading = AtomicBoolean(false)
     private var recThread: Thread? = null
 
@@ -77,7 +81,6 @@ class BilolWakeService : Service() {
         }
 
         prefetchAckAudio()
-
         running = true
         recThread = Thread { recordLoop() }.also { it.start() }
     }
@@ -108,13 +111,41 @@ class BilolWakeService : Service() {
                 http.newCall(reqBuilder.build()).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val b64 = JSONObject(resp.body?.string().orEmpty()).optString("audio_b64", "")
-                        if (b64.isNotEmpty()) {
-                            f.writeBytes(Base64.decode(b64, Base64.DEFAULT))
-                        }
+                        if (b64.isNotEmpty()) f.writeBytes(Base64.decode(b64, Base64.DEFAULT))
                     }
                 }
             } catch (_: Exception) {}
         }.start()
+    }
+
+    /** echo.ts uslubi: Bilol o'zining oxirgi gapini qaytib eshitsa e'tiborsiz qoldiradi */
+    private fun isPastEcho(heard: String): Boolean {
+        if (System.currentTimeMillis() - lastSpokenAtMs > 12000L) return false
+        val said = lastSpokenText
+        if (said.isBlank()) return false
+        val words = { s: String -> s.lowercase().split(Regex("[^\\p{L}\\p{N}']+")).filter { it.isNotEmpty() } }
+        val h = words(heard)
+        val p = words(said)
+        if (h.size < 4 || p.size < 3) return false
+        val same = { a: String, b: String -> a == b || (a.length >= 4 && b.startsWith(a.take(4))) }
+        val cut = BooleanArray(h.size)
+        for (i in h.indices) {
+            for (j in p.indices) {
+                var k = 0
+                while (i + k < h.size && j + k < p.size && same(h[i + k], p[j + k])) k++
+                if (k >= 3) for (n in i until i + k) cut[n] = true
+            }
+        }
+        return cut.count { it } >= (0.7 * h.size)
+    }
+
+    /** voiceCheck.ts uslubi: xatolik bo'lsa ham yordamchi kar bo'lib qolmaydi (fail-open) */
+    private fun passesOwnerCheck(pcmBytes: ByteArray): Boolean {
+        return try {
+            if (!VoiceId.isEnrolled(this)) true else VoiceId.matchesOwner(this, pcmBytes)
+        } catch (_: Exception) {
+            true
+        }
     }
 
     private fun beep() {
@@ -157,6 +188,7 @@ class BilolWakeService : Service() {
         val frameSize = 1600 // 100 ms @ 16 kHz
         val buf = ShortArray(frameSize)
         val pcmOut = ByteArrayOutputStream()
+        val preRoll = ArrayDeque<ByteArray>(PRE_ROLL_FRAMES)
 
         var noiseSum = 0.0
         var calCount = 0
@@ -187,6 +219,7 @@ class BilolWakeService : Service() {
                 if (busySpeaking || uploading.get()) {
                     inSpeech = false
                     pcmOut.reset()
+                    preRoll.clear()
                     silenceMs = 0L
                     speechMs = 0L
                     continue
@@ -198,6 +231,7 @@ class BilolWakeService : Service() {
                     sum += v * v
                 }
                 val rms = sqrt(sum / read)
+                val frameBytes = shortsToBytes(buf, read)
                 val awaiting = System.currentTimeMillis() < awaitingCommandUntilMs
                 val maxSpeechMs = if (awaiting) 5500L else 2800L
 
@@ -205,23 +239,26 @@ class BilolWakeService : Service() {
                     if (!inSpeech) {
                         inSpeech = true
                         pcmOut.reset()
+                        // 500 ms pre-rollni boshiga qo'shamiz ("Bi-" kesilmasligi uchun)
+                        for (pf in preRoll) pcmOut.write(pf)
                         speechMs = 0L
                     }
                     silenceMs = 0L
                     speechMs += 100L
-                    writeShortsToStream(buf, read, pcmOut)
+                    pcmOut.write(frameBytes)
                 } else if (inSpeech) {
                     silenceMs += 100L
-                    writeShortsToStream(buf, read, pcmOut)
+                    pcmOut.write(frameBytes)
                     if (silenceMs >= 450L || speechMs >= maxSpeechMs) {
                         val pcmBytes = pcmOut.toByteArray()
                         pcmOut.reset()
+                        preRoll.clear()
                         inSpeech = false
                         silenceMs = 0L
                         val durMs = speechMs
                         speechMs = 0L
                         if (durMs >= 300L && pcmBytes.size > 9000) {
-                            if (VoiceId.isEnrolled(this) && !VoiceId.matchesOwner(this, pcmBytes)) {
+                            if (!passesOwnerCheck(pcmBytes)) {
                                 updateNotification("Begona ovoz e'tiborga olinmadi")
                                 continue
                             }
@@ -237,6 +274,9 @@ class BilolWakeService : Service() {
                             }
                         }
                     }
+                } else {
+                    if (preRoll.size >= PRE_ROLL_FRAMES) preRoll.removeFirst()
+                    preRoll.addLast(frameBytes)
                 }
             }
         } catch (e: Exception) {
@@ -247,10 +287,10 @@ class BilolWakeService : Service() {
         }
     }
 
-    private fun writeShortsToStream(buf: ShortArray, count: Int, out: ByteArrayOutputStream) {
+    private fun shortsToBytes(buf: ShortArray, count: Int): ByteArray {
         val bb = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
         for (i in 0 until count) bb.putShort(buf[i])
-        out.write(bb.array())
+        return bb.array()
     }
 
     private fun wrapPcmInWav(pcm: ByteArray, sampleRate: Int): ByteArray {
@@ -304,11 +344,12 @@ class BilolWakeService : Service() {
                 }
                 val obj = JSONObject(raw)
                 val heard = obj.optString("heard", "")
+                val reply = obj.optString("reply", "")
                 val triggered = obj.optBoolean("triggered", false)
                 val audioB64 = obj.optString("audio_b64", "")
                 val awaitingNext = obj.optBoolean("awaiting_next", false)
 
-                if (!triggered) {
+                if (!triggered || isPastEcho(heard)) {
                     updateNotification(if (heard.isNotEmpty()) "Tinglayapti... (${heard.take(18)})" else "Tinglayapti (tez)... 'Bilol' deng")
                     return@use
                 }
@@ -318,6 +359,8 @@ class BilolWakeService : Service() {
                 busySpeaking = true
                 beep()
                 if (instant.handled) {
+                    lastSpokenText = instant.reply
+                    lastSpokenAtMs = System.currentTimeMillis()
                     updateNotification("Bajarildi: ${instant.reply}")
                     playServerTtsAsync(instant.reply) {
                         busySpeaking = false
@@ -326,6 +369,8 @@ class BilolWakeService : Service() {
                     return@use
                 }
 
+                lastSpokenText = if (awaitingNext) ACK_TEXT else reply
+                lastSpokenAtMs = System.currentTimeMillis()
                 updateNotification("Javob bermoqda...")
                 mainHandler.post {
                     val onFinish = {
@@ -347,7 +392,7 @@ class BilolWakeService : Service() {
                     }
                 }
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             updateNotification("Tinglayapti (tez)... 'Bilol' deng")
         }
     }
