@@ -5,7 +5,10 @@ import android.content.Intent
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
+import android.net.Uri
 import android.os.BatteryManager
+import android.provider.AlarmClock
+import android.provider.Settings
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -79,6 +82,85 @@ object InstantCommands {
             return Result(true, "Xayrli tong, aka! Soat $t, bugun $d, zaryad $pct foiz.")
         }
 
+        // 0.5) Budilnik (CommandPlugin.kt dan: "budilnik 7 30", "07:15 ga budilnik")
+        if (low.contains("budilnik") || low.contains("будильник")) {
+            val hm = Regex("(\\d{1,2})[:\\s.](\\d{2})").find(low)
+                ?: Regex("\\b(\\d{1,2})\\b").find(low)
+            if (hm != null) {
+                val h = hm.groupValues[1].toIntOrNull()?.coerceIn(0, 23) ?: 7
+                val min = if (hm.groupValues.size > 2) (hm.groupValues[2].toIntOrNull()?.coerceIn(0, 59) ?: 0) else 0
+                return try {
+                    val intent = Intent(AlarmClock.ACTION_SET_ALARM)
+                        .putExtra(AlarmClock.EXTRA_HOUR, h)
+                        .putExtra(AlarmClock.EXTRA_MINUTES, min)
+                        .putExtra(AlarmClock.EXTRA_MESSAGE, "Bilol budilnik")
+                        .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(intent)
+                    Result(true, "Budilnik %02d:%02d ga qo'yildi, aka!".format(h, min))
+                } catch (_: Exception) {
+                    Result(true, "Budilnikni qo'yib bo'lmadi.")
+                }
+            }
+        }
+
+        // 0.6) Taymer (CommandPlugin.kt dan: "taymer 5 minut", "10 daqiqa taymer", "30 sekund")
+        if (low.contains("taymer") || low.contains("таймер")) {
+            val num = Regex("(\\d{1,4})").find(low)?.groupValues?.get(1)?.toIntOrNull()
+            if (num != null && num > 0) {
+                val seconds = when {
+                    low.contains("soat") || low.contains("час") -> num * 3600
+                    low.contains("sekund") || low.contains("soniya") || low.contains("секунд") -> num
+                    else -> num * 60
+                }
+                return try {
+                    val intent = Intent(AlarmClock.ACTION_SET_TIMER)
+                        .putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+                        .putExtra(AlarmClock.EXTRA_MESSAGE, "Bilol taymer")
+                        .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(intent)
+                    val label = if (seconds >= 60 && seconds % 60 == 0) "${seconds / 60} daqiqa" else "$seconds soniya"
+                    Result(true, "$label ga taymer qo'yildi, aka!")
+                } catch (_: Exception) {
+                    Result(true, "Taymerni ishga tushirib bo'lmadi.")
+                }
+            }
+        }
+
+        // 0.7) Qo'ng'iroq qilish (xavfsiz: raqamni terish oynasini ochadi)
+        if (low.contains("qo'ng'iroq") || low.contains("qongiroq") || low.contains("telefon qil") || low.contains("позвони")) {
+            val phone = Regex("(\\+?\\d[\\d\\s-]{5,16}\\d)").find(low)?.groupValues?.get(1)
+                ?.replace(Regex("[\\s-]"), "")
+            if (!phone.isNullOrEmpty()) {
+                return try {
+                    val intent = Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", phone, null))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(intent)
+                    Result(true, "$phone raqamini terish oynasida ochyapman, aka.")
+                } catch (_: Exception) {
+                    Result(true, "Telefon oynasini ochib bo'lmadi.")
+                }
+            }
+        }
+
+        // 0.8) YouTube / musiqa qidirish
+        if (low.contains("youtube dan") || low.contains("yutubdan") || low.contains("musiqa qo'y") || low.contains("musiqa qoy") || low.contains("ютубе найди")) {
+            val q = low
+                .replace(Regex("(youtube dan|yutubdan|musiqa qo'y|musiqa qoy|ютубе найди|topib ber|top|qidir|och)"), "")
+                .trim(' ', ',', '.', '!', '?')
+            if (q.isNotEmpty()) {
+                return try {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(q)}"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(intent)
+                    Result(true, "YouTube'dan '$q' ni qidiryapman, aka!")
+                } catch (_: Exception) {
+                    Result(true, "YouTube qidiruvini ochib bo'lmadi.")
+                }
+            }
+        }
+
         // 1) Fonar / Chiroq
         if (low.contains("chiroq") || low.contains("fonar") || low.contains("фонар")) {
             val turnOn = low.contains("yoq") || low.contains("och") || low.contains("включ")
@@ -133,7 +215,26 @@ object InstantCommands {
             return Result(true, "Telefon zaryadi $pct foiz, aka.")
         }
 
-        // 5) Ilovalarni tezkor ochish
+        // 4.5) Tizim sozlamalarini tezkor ochish (CommandPlugin.kt dan)
+        val settingsMap = listOf(
+            listOf("wifi", "wi-fi", "vayfay", "вайфай") to (Settings.ACTION_WIFI_SETTINGS to "Wi-Fi sozlamalarini ochyapman."),
+            listOf("bluetooth", "blutuz", "блютуз") to (Settings.ACTION_BLUETOOTH_SETTINGS to "Bluetooth sozlamalarini ochyapman."),
+            listOf("ekran sozlama", "yorug'lik", "yoruglik", "экран") to (Settings.ACTION_DISPLAY_SETTINGS to "Ekran sozlamalarini ochyapman."),
+            listOf("xotira", "память") to (Settings.ACTION_INTERNAL_STORAGE_SETTINGS to "Xotira sozlamalarini ochyapman."),
+            listOf("joylashuv", "gps", "lokatsiya", "геолок") to (Settings.ACTION_LOCATION_SOURCE_SETTINGS to "Joylashuv sozlamalarini ochyapman."),
+        )
+        for ((keys, target) in settingsMap) {
+            if (keys.any { low.contains(it) }) {
+                return try {
+                    context.startActivity(Intent(target.first).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    Result(true, target.second)
+                } catch (_: Exception) {
+                    Result(true, "Bu sozlamani ochib bo'lmadi.")
+                }
+            }
+        }
+
+        // 5) Ilovalarni tezkor ochish (taniqli + o'rnatilgan istalgan ilovani nomi bo'yicha topish!)
         if (low.contains("och") || low.contains("открой")) {
             val apps = listOf(
                 listOf("telegram", "телеграм") to "org.telegram.messenger",
@@ -141,6 +242,7 @@ object InstantCommands {
                 listOf("youtube", "yutub", "ютуб") to "com.google.android.youtube",
                 listOf("chrome", "brauzer", "хром") to "com.android.chrome",
                 listOf("sozlama", "настройк") to "com.android.settings",
+                listOf("instagram", "инстаграм") to "com.instagram.android",
             )
             for ((keys, pkg) in apps) {
                 if (keys.any { low.contains(it) }) {
@@ -151,9 +253,35 @@ object InstantCommands {
                     }
                 }
             }
+            val appQuery = low.replace(Regex("(ni|ilova|ilovasini|ochib ber|och|открой)"), "").trim()
+            if (appQuery.length >= 3) {
+                val foundName = openAppByName(context, appQuery)
+                if (foundName != null) {
+                    return Result(true, "$foundName ilovasini ochyapman, aka!")
+                }
+            }
         }
 
         return Result(false)
+    }
+
+    private fun openAppByName(context: Context, query: String): String? {
+        return try {
+            val pm = context.packageManager
+            val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val list = pm.queryIntentActivities(main, 0)
+            val q = query.lowercase(Locale.getDefault())
+            val match = list.firstOrNull { info ->
+                val label = info.loadLabel(pm).toString().lowercase(Locale.getDefault())
+                label.contains(q) || q.contains(label)
+            } ?: return null
+            val launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName) ?: return null
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(launch)
+            match.loadLabel(pm).toString()
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun saveRoutine(context: Context, phrase: String, steps: List<String>) {
