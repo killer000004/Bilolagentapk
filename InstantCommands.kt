@@ -6,6 +6,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.os.BatteryManager
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -13,12 +15,46 @@ import java.util.Locale
 object InstantCommands {
 
     data class Result(val handled: Boolean, val reply: String = "")
+    private const val PREF_ROUTINES = "bilol_routines_prefs"
+    private const val KEY_ROUTINES = "items"
 
-    fun tryExecute(context: Context, rawText: String): Result {
+    fun tryExecute(context: Context, rawText: String, depth: Int = 0): Result {
         val low = rawText.lowercase(Locale.getDefault())
+            .replace(Regex("\\b(biloljon|bilol|bilal|bilo|belol|билол|било)\\b"), "")
+            .trim(' ', ',', '.', '!', '?')
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
-        // 0) Routines (Ovozli ssenariylar — 0.1 soniyada, internetsiz!)
+        // -1) Ovoz bilan yangi Routine yaratish: "men <ibora> desam, <step1> va <step2>"
+        if (depth == 0) {
+            val m = Regex("men\\s+(.+?)\\s+desam[,\\s]+(.+)").find(low)
+            if (m != null) {
+                val phrase = m.groupValues[1].trim()
+                val stepsRaw = m.groupValues[2].trim()
+                val steps = stepsRaw.split(Regex("\\s+va\\s+|,\\s*")).map { it.trim() }.filter { it.isNotEmpty() }
+                if (phrase.isNotEmpty() && steps.isNotEmpty()) {
+                    saveRoutine(context, phrase, steps)
+                    return Result(true, "Eslab qoldim, aka! '$phrase' desangiz ${steps.size} ta amalni bajaraman.")
+                }
+            }
+            if (low.contains("ssenariy") || low.contains("rutinlar")) {
+                val list = loadRoutines(context)
+                return if (list.isEmpty()) {
+                    Result(true, "Saqlangan ssenariylar: uxlash, kino vaqti, ish rejimi, xayrli tong.")
+                } else {
+                    val names = list.map { it.first }.joinToString(", ")
+                    Result(true, "Siz qo'shgan ssenariylar: $names.")
+                }
+            }
+            // Saqlangan foydalanuvchi ssenariylarini tekshirish
+            for ((phrase, steps) in loadRoutines(context)) {
+                if (low.contains(phrase)) {
+                    for (step in steps) tryExecute(context, step, depth + 1)
+                    return Result(true, "Bajarildi, aka! '$phrase' ishga tushdi.")
+                }
+            }
+        }
+
+        // 0) Tayyor Routines (0.1 soniyada, internetsiz!)
         if (low.contains("uxlash") || low.contains("uxlayman") || low.contains("tun rejimi") || low.contains("ухла") || low.contains("спать")) {
             setTorch(context, false)
             setVolumePercent(am, 0)
@@ -56,8 +92,14 @@ object InstantCommands {
             }
         }
 
-        // 2) Ovoz balandligi
+        // 2) Ovoz balandligi (aniq foiz ham qo'llab-quvvatlanadi: "ovozni 40 qil")
         if (low.contains("ovoz") || low.contains("громк")) {
+            val pctMatch = Regex("(\\d{1,3})").find(low)
+            if (pctMatch != null) {
+                val pct = pctMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 100) ?: 50
+                setVolumePercent(am, pct)
+                return Result(true, "Ovoz $pct foizga qo'yildi!")
+            }
             if (low.contains("baland") || low.contains("ko'tar") || low.contains("kotar") || low.contains("oshir") || low.contains("прибав")) {
                 am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
                 am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
@@ -112,6 +154,40 @@ object InstantCommands {
         }
 
         return Result(false)
+    }
+
+    private fun saveRoutine(context: Context, phrase: String, steps: List<String>) {
+        val prefs = context.getSharedPreferences(PREF_ROUTINES, Context.MODE_PRIVATE)
+        val arr = JSONArray(prefs.getString(KEY_ROUTINES, "[]") ?: "[]")
+        val next = JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optString("phrase") != phrase) next.put(o)
+        }
+        val stepsArr = JSONArray()
+        steps.forEach { stepsArr.put(it) }
+        next.put(JSONObject().put("phrase", phrase).put("steps", stepsArr))
+        while (next.length() > 30) next.remove(0)
+        prefs.edit().putString(KEY_ROUTINES, next.toString()).apply()
+    }
+
+    private fun loadRoutines(context: Context): List<Pair<String, List<String>>> {
+        return try {
+            val prefs = context.getSharedPreferences(PREF_ROUTINES, Context.MODE_PRIVATE)
+            val arr = JSONArray(prefs.getString(KEY_ROUTINES, "[]") ?: "[]")
+            val out = mutableListOf<Pair<String, List<String>>>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val ph = o.optString("phrase", "")
+                val sa = o.optJSONArray("steps") ?: continue
+                val steps = mutableListOf<String>()
+                for (j in 0 until sa.length()) steps.add(sa.optString(j, ""))
+                if (ph.isNotEmpty() && steps.isNotEmpty()) out.add(ph to steps)
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     private fun setVolumePercent(am: AudioManager, percent: Int) {
