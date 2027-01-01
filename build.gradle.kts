@@ -17,13 +17,19 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
-        }
-    }
+                  - name: Arrange Android folder structure
+        run: |
+          mkdir -p app/src/main/java/uz/bilol/assistant
+          mkdir -p app/src/main/res/layout
+          mkdir -p app/src/main/res/values
+          mkdir -p app/src/main/res/xml
+          [ -f AndroidManifest.xml ] && mv -f AndroidManifest.xml app/src/main/
+          [ -f proguard-rules.pro ] && mv -f proguard-rules.pro app/
+          for f in *.kt; do [ -f "$f" ] && mv -f "$f" app/src/main/java/uz/bilol/assistant/; done
+          [ -f activity_main.xml ] && mv -f activity_main.xml app/src/main/res/layout/
+          [ -f strings.xml ] && mv -f strings.xml app/src/main/res/values/
+          [ -f themes.xml ] && mv -f themes.xml app/src/main/res/values/
+          [ -f accessibility_service_config.xml ] && mv -f accessibility_service_config.xml app/src/main/res/xml/
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
