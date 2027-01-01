@@ -164,15 +164,22 @@ object InstantCommands {
             }
         }
 
-        // 1) Fonar / Chiroq
-        if (low.contains("chiroq") || low.contains("fonar") || low.contains("фонар")) {
-            val turnOn = low.contains("yoq") || low.contains("och") || low.contains("включ")
-            val turnOff = low.contains("o'chir") || low.contains("ochir") || low.contains("yop") || low.contains("выключ")
+        // 1) Fonar / Chiroq (lotin, kirill va STT xatolari bilan)
+        if (low.contains("chiroq") || low.contains("chirok") || low.contains("chiriq") ||
+            low.contains("fonar") || low.contains("svet") ||
+            low.contains("чироқ") || low.contains("чирок") || low.contains("чирик") ||
+            low.contains("фонар") || low.contains("свет")
+        ) {
+            val turnOff = low.contains("o'chir") || low.contains("ochir") || low.contains("yop") ||
+                low.contains("ўчир") || low.contains("учир") || low.contains("ёп") || low.contains("выключ")
+            val turnOn = !turnOff && (low.contains("yoq") || low.contains("yo'q") || low.contains("och") ||
+                low.contains("ёқ") || low.contains("ек") || low.contains("оч") ||
+                low.contains("включ") || low.contains("yon"))
             if (turnOn || turnOff) {
                 return if (setTorch(context, turnOn)) {
                     Result(true, if (turnOn) "Chiroq yoqildi, aka!" else "Chiroq o'chirildi, aka!")
                 } else {
-                    Result(true, "Chiroqni boshqarib bo'lmadi.")
+                    Result(true, "Chiroqni yoqib bo'lmadi — kamera ruxsatini tekshiring.")
                 }
             }
         }
@@ -421,10 +428,14 @@ object InstantCommands {
     private fun setTorch(context: Context, enabled: Boolean): Boolean {
         return try {
             val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            val camId = cm.cameraIdList.firstOrNull { id ->
+            val flashIds = cm.cameraIdList.filter { id ->
                 cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            } ?: return false
-            cm.setTorchMode(camId, enabled)
+            }
+            if (flashIds.isEmpty()) return false
+            val preferred = flashIds.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            } ?: flashIds.first()
+            cm.setTorchMode(preferred, enabled)
             true
         } catch (_: Exception) {
             false
