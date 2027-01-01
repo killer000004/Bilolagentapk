@@ -66,7 +66,8 @@ jobs:
               namespace = "uz.bilol.assistant"
               compileSdk = 34
               defaultConfig {
-                  applicationId = "uz.bilol.assistant"
+                      applicationId = "uz.bilol.assistant.v2"
+
                   minSdk = 26
                   targetSdk = 34
                   versionCode = 1
