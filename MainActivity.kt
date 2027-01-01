@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -28,6 +29,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -81,6 +83,7 @@ class MainActivity : AppCompatActivity() {
             cacheMode = WebSettings.LOAD_DEFAULT
             allowFileAccess = true
         }
+        webView.addJavascriptInterface(BilolPhoneBridge(), "BilolPhone")
         webView.webViewClient = WebViewClient()
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest) {
@@ -324,5 +327,23 @@ class MainActivity : AppCompatActivity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (webView.canGoBack()) webView.goBack() else super.onBackPressed()
+    }
+
+    inner class BilolPhoneBridge {
+        @JavascriptInterface
+        fun runCommand(text: String): String {
+            return try {
+                val res = InstantCommands.tryExecute(this@MainActivity, text)
+                JSONObject()
+                    .put("handled", res.handled)
+                    .put("reply", res.reply)
+                    .toString()
+            } catch (e: Exception) {
+                JSONObject()
+                    .put("handled", false)
+                    .put("reply", "")
+                    .toString()
+            }
+        }
     }
 }
