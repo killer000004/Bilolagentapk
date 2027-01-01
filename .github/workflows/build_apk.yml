@@ -106,7 +106,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <string name="app_name">Bilol AI</string>
-              <string name="accessibility_service_desc">Bilol AI ovozli buyruqlaringiz bo'yicha ekrandagi tugmalarni bosish, aylantirish, matn yozish, orqaga qaytish va skrinshot olish uchun xizmat qiladi.</string>
+              <string name="accessibility_service_desc">Bilol AI ekran boshqaruvi xizmati</string>
           </resources>
           EOF
 
